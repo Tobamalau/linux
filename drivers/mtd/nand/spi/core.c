@@ -10,6 +10,7 @@
 #define pr_fmt(fmt)	"spi-nand: " fmt
 
 #include <linux/device.h>
+#include <linux/debugfs.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -443,6 +444,10 @@ static int spinand_read_from_cache_op(struct spinand_device *spinand,
 			 * reading within regular mode.
 			 */
 			spinand->cont_read_possible = false;
+			if (spinand->read_mode == SPINAND_READ_CONTINUOUS) {
+				spinand->read_mode = SPINAND_READ_AUTO;
+				return -EOPNOTSUPP;
+			}
 			return -EAGAIN;
 		}
 	}
@@ -885,11 +890,12 @@ static bool spinand_use_cont_read(struct mtd_info *mtd, loff_t from,
 	struct spinand_device *spinand = nand_to_spinand(nand);
 	struct nand_pos start_pos, end_pos;
 
-	if (!spinand->cont_read_possible)
+	if (!spinand->cont_read_possible || spinand->read_mode == SPINAND_READ_BUFFER)
 		return false;
 
 	/* OOBs won't be retrieved */
-	if (ops->ooblen || ops->oobbuf)
+	if (ops->ooblen || ops->oobbuf || !ops->len ||
+	    (spinand->read_mode == SPINAND_READ_CONTINUOUS && ops->mode == MTD_OPS_RAW))
 		return false;
 
 	nanddev_offs_to_pos(nand, from, &start_pos);
@@ -911,7 +917,8 @@ static bool spinand_use_cont_read(struct mtd_info *mtd, loff_t from,
 		return false;
 	}
 
-	return start_pos.page < end_pos.page;
+	return spinand->read_mode == SPINAND_READ_CONTINUOUS ||
+	       start_pos.page < end_pos.page;
 }
 
 static int spinand_mtd_read(struct mtd_info *mtd, loff_t from,
@@ -1361,8 +1368,8 @@ static void spinand_manufacturer_cleanup(struct spinand_device *spinand)
 }
 
 static const struct spi_mem_op *
-spinand_select_op_variant(struct spinand_device *spinand,
-			  const struct spinand_op_variants *variants)
+spinand_select_variant(struct spinand_device *spinand,
+		       const struct spinand_op_variants *variants, int dtr)
 {
 	struct nand_device *nand = spinand_to_nand(spinand);
 	const struct spi_mem_op *best_variant = NULL;
@@ -1374,6 +1381,10 @@ spinand_select_op_variant(struct spinand_device *spinand,
 		u64 op_duration_ns = 0;
 		unsigned int nbytes;
 		int ret;
+
+		if (dtr >= 0 && dtr != !!(op.cmd.dtr || op.addr.dtr ||
+					  op.dummy.dtr || op.data.dtr))
+			continue;
 
 		nbytes = nanddev_per_page_oobsize(nand) +
 			 nanddev_page_size(nand);
@@ -1401,6 +1412,13 @@ spinand_select_op_variant(struct spinand_device *spinand,
 	}
 
 	return best_variant;
+}
+
+static const struct spi_mem_op *
+spinand_select_op_variant(struct spinand_device *spinand,
+			  const struct spinand_op_variants *variants)
+{
+	return spinand_select_variant(spinand, variants, -1);
 }
 
 /**
@@ -1438,6 +1456,10 @@ int spinand_match_and_init(struct spinand_device *spinand,
 			continue;
 
 		nand->memorg = table[i].memorg;
+#ifdef CONFIG_DEBUG_FS
+		if (!strcmp(info->model, "W25N02JW"))
+			spinand->debug_chip = info;
+#endif
 		nanddev_set_ecc_requirements(nand, &table[i].eccreq);
 		spinand->eccinfo = table[i].eccinfo;
 		spinand->flags = table[i].flags;
@@ -1756,6 +1778,184 @@ static void spinand_cleanup(struct spinand_device *spinand)
 	kfree(spinand->scratchbuf);
 }
 
+#ifdef CONFIG_DEBUG_FS
+static int spinand_debug_mode_get(void *data, u64 *val)
+{
+	struct spinand_device *spinand = data;
+
+	mutex_lock(&spinand->lock);
+	*val = spinand->read_mode;
+	mutex_unlock(&spinand->lock);
+	return 0;
+}
+
+static int spinand_debug_mode_set(void *data, u64 val)
+{
+	struct spinand_device *spinand = data;
+	int ret = 0;
+
+	mutex_lock(&spinand->lock);
+	if (val > SPINAND_READ_CONTINUOUS)
+		ret = -EINVAL;
+	else if (val == SPINAND_READ_CONTINUOUS && !spinand->cont_read_possible)
+		ret = -EOPNOTSUPP;
+	else
+		spinand->read_mode = val;
+	mutex_unlock(&spinand->lock);
+	return ret;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(spinand_mode_fops, spinand_debug_mode_get,
+			 spinand_debug_mode_set, "%llu\n");
+
+static int spinand_debug_dtr_get(void *data, u64 *val)
+{
+	struct spinand_device *spinand = data;
+
+	mutex_lock(&spinand->lock);
+	*val = spinand->op_templates.read_cache->data.dtr;
+	mutex_unlock(&spinand->lock);
+	return 0;
+}
+
+static int spinand_debug_dtr_set(void *data, u64 val)
+{
+	struct spinand_device *spinand = data;
+	const struct spinand_info *chip = spinand->debug_chip;
+	struct spi_device *spi = spinand->spimem->spi;
+	const struct spi_mem_op *read, *cont, *old;
+	unsigned long hz;
+	u32 old_max;
+	int i, ret;
+
+	if (val > 1)
+		return -EINVAL;
+
+	mutex_lock(&spinand->lock);
+	ret = spi_mem_bus_clock(spinand->spimem, &hz, false);
+	if (ret)
+		goto out;
+	if (!hz || hz > spinand->board_max_hz) {
+		ret = -ERANGE;
+		goto out;
+	}
+
+	old_max = spi->max_speed_hz;
+	spi->max_speed_hz = hz;
+	read = spinand_select_variant(spinand, chip->op_variants.read_cache, val);
+	cont = spinand_select_variant(spinand, chip->op_variants.cont_read_cache, val);
+	if (!read || !cont) {
+		ret = -EOPNOTSUPP;
+		goto restore_limit;
+	}
+
+	/* W25N02JW selects the HS bit (and thus dummy cycles) from read_cache. */
+	old = spinand->op_templates.read_cache;
+	spinand->op_templates.read_cache = read;
+	ret = spinand->configure_chip(spinand);
+	if (ret) {
+		spinand->op_templates.read_cache = old;
+		if (spinand->configure_chip(spinand))
+			dev_err(&spi->dev, "failed to restore NAND read configuration\n");
+		goto restore_limit;
+	}
+
+	spinand->op_templates.cont_read_cache = cont;
+	for (i = 0; i < spinand->base.memorg.planes_per_lun; i++) {
+		struct spi_mem_dirmap_info *info = &spinand->dirmaps[i].rdesc->info;
+
+		/* SC846 uses spi_mem_no_dirmap_read(), which copies this template. */
+		info->primary_op_tmpl = *read;
+		if (info->secondary_op_tmpl.cmd.opcode)
+			info->secondary_op_tmpl = *cont;
+	}
+	goto out;
+
+restore_limit:
+	spi->max_speed_hz = old_max;
+out:
+	mutex_unlock(&spinand->lock);
+	return ret;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(spinand_dtr_fops, spinand_debug_dtr_get,
+			 spinand_debug_dtr_set, "%llu\n");
+
+static int spinand_debug_clock_get(void *data, u64 *val)
+{
+	struct spinand_device *spinand = data;
+	unsigned long hz;
+	int ret;
+
+	mutex_lock(&spinand->lock);
+	ret = spi_mem_bus_clock(spinand->spimem, &hz, false);
+	if (!ret)
+		*val = hz;
+	mutex_unlock(&spinand->lock);
+	return ret;
+}
+
+/* Called with the NAND locked: these templates are the ones used for I/O. */
+static bool spinand_debug_rate_valid(struct spinand_device *spinand, u64 hz)
+{
+	const struct spi_mem_op *ops[] = {
+		spinand->op_templates.read_cache, spinand->op_templates.cont_read_cache,
+		spinand->op_templates.write_cache, spinand->op_templates.update_cache,
+	};
+	int i;
+
+	if (!hz || hz > spinand->board_max_hz)
+		return false;
+	for (i = 0; i < ARRAY_SIZE(ops); i++)
+		if (ops[i] && ops[i]->max_freq && hz > ops[i]->max_freq)
+			return false;
+	return true;
+}
+
+static int spinand_debug_clock_set(void *data, u64 val)
+{
+	struct spinand_device *spinand = data;
+	unsigned long hz = val;
+	int ret = -ERANGE;
+
+	mutex_lock(&spinand->lock);
+	if (spinand_debug_rate_valid(spinand, val)) {
+		ret = spi_mem_bus_clock(spinand->spimem, &hz, true);
+		if (!ret) {
+			pr_err("error spinand->spimem->spi->max_speed_hz=%u hz=%u ret=%d", spinand->spimem->spi->max_speed_hz, hz, ret);
+			spinand->spimem->spi->max_speed_hz = hz;
+		}
+	}
+	mutex_unlock(&spinand->lock);
+	return ret;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(spinand_clock_fops, spinand_debug_clock_get,
+			 spinand_debug_clock_set, "%llu\n");
+
+static void spinand_debug_init(struct spinand_device *spinand)
+{
+	struct spi_device *spi = spinand->spimem->spi;
+	char name[64];
+	int i;
+
+	if (!spinand->debug_chip || !spi->controller->mem_ops ||
+	    !spi->controller->mem_ops->bus_clock)
+		return;
+	for (i = 0; i < spinand->base.memorg.planes_per_lun; i++)
+		if (!spinand->dirmaps[i].rdesc->nodirmap ||
+		    spinand->dirmaps[i].rdesc != spinand->dirmaps[i].rdesc_ecc)
+			return;
+
+	spinand->board_max_hz = spi->max_speed_hz;
+	snprintf(name, sizeof(name), "spinand-%s", dev_name(&spi->dev));
+	spinand->debug_dir = debugfs_create_dir(name, NULL);
+	if (IS_ERR_OR_NULL(spinand->debug_dir))
+		return;
+
+	debugfs_create_file("read_mode", 0600, spinand->debug_dir, spinand, &spinand_mode_fops);
+	debugfs_create_file("dtr", 0600, spinand->debug_dir, spinand, &spinand_dtr_fops);
+	debugfs_create_file("clock_hz", 0600, spinand->debug_dir, spinand, &spinand_clock_fops);
+}
+#endif
+
 static int spinand_probe(struct spi_mem *mem)
 {
 	struct spinand_device *spinand;
@@ -1782,6 +1982,9 @@ static int spinand_probe(struct spi_mem *mem)
 	if (ret)
 		goto err_spinand_cleanup;
 
+#ifdef CONFIG_DEBUG_FS
+	spinand_debug_init(spinand);
+#endif
 	return 0;
 
 err_spinand_cleanup:
@@ -1803,6 +2006,11 @@ static int spinand_remove(struct spi_mem *mem)
 	if (ret)
 		return ret;
 
+#ifdef CONFIG_DEBUG_FS
+	debugfs_remove_recursive(spinand->debug_dir);
+	if (spinand->board_max_hz)
+		mem->spi->max_speed_hz = spinand->board_max_hz;
+#endif
 	spinand_cleanup(spinand);
 
 	return 0;

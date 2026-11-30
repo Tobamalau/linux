@@ -386,6 +386,7 @@ static const int cdns_mrvl_xspi_clk_div_list[] = {
 struct cdns_xspi_dev {
 	struct platform_device *pdev;
 	struct device *dev;
+	struct clk *clk;
 
 	void __iomem *iobase;
 	void __iomem *auxbase;
@@ -1111,7 +1112,6 @@ static bool cdns_sc846_xspi_supports_op(struct spi_mem *mem,
 {
 	bool dtr = op->cmd.dtr || op->addr.dtr || op->dummy.dtr ||
 		   op->data.dtr;
-	struct spi_device *spi = mem->spi;
 
 	if (!spi_mem_default_supports_op(mem, op))
 		return false;
@@ -1146,7 +1146,59 @@ static const struct spi_controller_mem_ops cadence_xspi_mem_ops = {
 	.adjust_op_size = cdns_xspi_adjust_mem_op_size,
 };
 
+static int cdns_sc846_xspi_relock(struct cdns_xspi_dev *xspi)
+{
+	void __iomem *ctl = xspi->iobase + CDNS_XSPI_RF_MINICTRL_REGS_DLL_PHY_CTRL;
+
+	writel(readl(ctl) & ~CDNS_XSPI_DLL_RST_N, ctl);
+	cdns_xspi_reset_dll(xspi);
+	return adi_xspi_dll_locked(xspi);
+}
+
+static int cdns_sc846_xspi_bus_clock(struct spi_mem *mem, unsigned long *hz,
+				    bool set)
+{
+	struct cdns_xspi_dev *xspi = spi_controller_get_devdata(mem->spi->controller);
+	unsigned long old;
+	int ret;
+
+	if (!xspi->clk)
+		return -EOPNOTSUPP;
+
+	old = clk_get_rate(xspi->clk);
+	if (!set) {
+		*hz = old;
+		return 0;
+	}
+
+	/* This is a bus-wide clock, not a per-chip-select divider. */
+	if (of_get_available_child_count(xspi->dev->of_node) != 1)
+		return -EBUSY;
+	if (clk_round_rate(xspi->clk, *hz) != *hz)
+		return -ERANGE;
+	if (old == *hz)
+		return 0;
+
+	ret = cdns_xspi_wait_for_controller_idle(xspi);
+	if (ret)
+		return ret;
+	ret = clk_set_rate(xspi->clk, *hz);
+	if (ret)
+		return ret;
+
+	/* HRM 21-91: re-initialize the PHY after changing XSPI_CLK. */
+	ret = cdns_sc846_xspi_relock(xspi);
+	if (!ret && clk_get_rate(xspi->clk) == *hz)
+		return 0;
+
+	if (clk_set_rate(xspi->clk, old))
+		dev_err(xspi->dev, "failed to restore XSPI_CLK\n");
+	cdns_sc846_xspi_relock(xspi);
+	return ret ?: -ERANGE;
+}
+
 static const struct spi_controller_mem_ops sc846_xspi_mem_ops = {
+	.bus_clock = cdns_sc846_xspi_bus_clock,
 	.supports_op = cdns_sc846_xspi_supports_op,
 	.exec_op = cdns_xspi_mem_op_execute,
 	.adjust_op_size = cdns_xspi_adjust_mem_op_size,
@@ -1586,6 +1638,7 @@ static int cdns_xspi_probe(struct platform_device *pdev)
 	if (IS_ERR(xspi_clk))
 		return dev_err_probe(cdns_xspi->dev, PTR_ERR(xspi_clk),
 				     "Failed to get xspi_clk\n");
+	cdns_xspi->clk = xspi_clk;
 
 	rstc = devm_reset_control_get_optional_exclusive(dev, NULL);
 	if (IS_ERR(rstc))

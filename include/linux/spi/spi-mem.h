@@ -292,6 +292,8 @@ static inline void *spi_mem_get_drvdata(struct spi_mem *mem)
  * @exec_op: execute a SPI memory operation
  *           not all driver provides supports_op(), so it can return -EOPNOTSUPP
  *           if the op is not supported by the driver/controller
+ * @bus_clock: read or set the physical memory clock (Hz) while the bus is idle.
+ *             A set must either apply the exact rate or return an error.
  * @get_name: get a custom name for the SPI mem device from the controller.
  *	      This might be needed if the controller driver has been ported
  *	      to use the SPI mem layer and a custom name is used to keep
@@ -335,6 +337,7 @@ struct spi_controller_mem_ops {
 			    const struct spi_mem_op *op);
 	int (*exec_op)(struct spi_mem *mem,
 		       const struct spi_mem_op *op);
+	int (*bus_clock)(struct spi_mem *mem, unsigned long *hz, bool set);
 	const char *(*get_name)(struct spi_mem *mem);
 	int (*dirmap_create)(struct spi_mem_dirmap_desc *desc);
 	void (*dirmap_destroy)(struct spi_mem_dirmap_desc *desc);
@@ -437,6 +440,7 @@ bool spi_mem_supports_op(struct spi_mem *mem,
 
 int spi_mem_exec_op(struct spi_mem *mem,
 		    const struct spi_mem_op *op);
+int spi_mem_bus_clock(struct spi_mem *mem, unsigned long *hz, bool set);
 
 const char *spi_mem_get_name(struct spi_mem *mem);
 

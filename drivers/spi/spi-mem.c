@@ -324,6 +324,24 @@ static void spi_mem_access_end(struct spi_mem *mem)
 		pm_runtime_put(ctlr->dev.parent);
 }
 
+int spi_mem_bus_clock(struct spi_mem *mem, unsigned long *hz, bool set)
+{
+	const struct spi_controller_mem_ops *ops = mem->spi->controller->mem_ops;
+	int ret;
+
+	if (!ops || !ops->bus_clock)
+		return -EOPNOTSUPP;
+
+	ret = spi_mem_access_start(mem);
+	if (!ret) {
+		ret = ops->bus_clock(mem, hz, set);
+		spi_mem_access_end(mem);
+	}
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(spi_mem_bus_clock);
+
 static void spi_mem_add_op_stats(struct spi_statistics __percpu *pcpu_stats,
 				 const struct spi_mem_op *op, int exec_op_ret)
 {

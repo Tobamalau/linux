@@ -219,12 +219,15 @@ static void sc846_clock_probe(struct device_node *np)
 					       spi_sels, &cdu_lock);
 	clks[ADSP_SC846_CLK_GIGE_SEL] = cdu_mux("gige_sel", cdu + CDU_CFG7,
 						gige_sels, &cdu_lock);
-	clks[ADSP_SC846_CLK_XSPI1_SEL] = cdu_mux("xspi1_sel", cdu + CDU_CFG8,
-						 xspi1_sels, &cdu_lock);
+	/* Select among existing source rates; never retune a shared SCLK for flash. */
+	clks[ADSP_SC846_CLK_XSPI1_SEL] =
+		clk_register_mux(NULL, "xspi1_sel", xspi1_sels, ARRAY_SIZE(xspi1_sels),
+				 0, cdu + CDU_CFG8, CDU_MUX_SHIFT, CDU_MUX_WIDTH, 0, &cdu_lock);
 	clks[ADSP_SC846_CLK_LP_SEL] = cdu_mux("lp_sel", cdu + CDU_CFG9, lp_sels,
 					      &cdu_lock);
-	clks[ADSP_SC846_CLK_XSPI0_SEL] = cdu_mux("xspi0_sel", cdu + CDU_CFG10,
-						 xspi0_sels, &cdu_lock);
+	clks[ADSP_SC846_CLK_XSPI0_SEL] =
+		clk_register_mux(NULL, "xspi0_sel", xspi0_sels, ARRAY_SIZE(xspi0_sels),
+				 0, cdu + CDU_CFG10, CDU_MUX_SHIFT, CDU_MUX_WIDTH, 0, &cdu_lock);
 	clks[ADSP_SC846_CLK_TRACE_SEL] = cdu_mux("trace_sel", cdu + CDU_CFG12,
 						 trace_sels, &cdu_lock);
 	clks[ADSP_SC846_CLK_PWM_SEL] = cdu_mux("pwm_sel", cdu + CDU_CFG13,

@@ -619,6 +619,10 @@ struct spinand_dirmap {
  * @op_templates.write_cache: write cache op template
  * @op_templates.update_cache: update cache op template
  * @op_templates.cont_read_cache: continuous read cache op template (optional)
+ * @read_mode: automatic, buffer or continuous read policy
+ * @debug_chip: chip variant table for runtime read-mode selection
+ * @debug_dir: per-device diagnostic controls
+ * @board_max_hz: original SPI device speed limit
  * @select_target: select a specific target/die. Usually called before sending
  *		   a command addressing a page or an eraseblock embedded in
  *		   this die. Only required if your chip exposes several dies
@@ -660,6 +664,16 @@ struct spinand_device {
 	} op_templates;
 
 	struct spinand_dirmap *dirmaps;
+	enum {
+		SPINAND_READ_AUTO,
+		SPINAND_READ_BUFFER,
+		SPINAND_READ_CONTINUOUS,
+	} read_mode;
+#ifdef CONFIG_DEBUG_FS
+	const struct spinand_info *debug_chip;
+	struct dentry *debug_dir;
+	u32 board_max_hz;
+#endif
 
 	int (*select_target)(struct spinand_device *spinand,
 			     unsigned int target);
