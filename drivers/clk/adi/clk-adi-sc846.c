@@ -9,9 +9,11 @@
  */
 
 #include <dt-bindings/clock/adi-sc5xx-clock.h>
+#include <linux/bitfield.h>
 #include <linux/clk-provider.h>
 #include <linux/clk.h>
 #include <linux/err.h>
+#include <linux/iopoll.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -42,6 +44,123 @@ static const char *const xspi0_sels[] = { "sclk0_0", "oclk_0", "sclk1_1", "dummy
 static const char *const trace_sels[] = { "sclk0_0", "dummy", "dummy", "dummy" };
 static const char *const pwm_sels[] = { "sysclk_0", "clkpwm", "dummy", "dummy" };
 static const char *const mshc_sels[] = { "sclk0_0", "sysclk_1", "dummy", "dummy" };
+
+#define SC846_S1SELEX		GENMASK(23, 16)
+#define SC846_S1SELEXEN		BIT(17)
+#define SC846_DIV_LOCK		BIT(31)
+#define SC846_DIV_UPDT		BIT(30)
+#define SC846_CLKSALGN		BIT(3)
+#define SC846_PLOCK		BIT(2)
+#define SC846_PLLBP		BIT(1)
+
+static struct clk_divider s1ex;
+static struct clk_mux xspi1_mux;
+static void __iomem *cgu1_base;
+static void __iomem *xspi0_cfg;
+
+static bool sc846_xspi0_uses_sclk1(void)
+{
+	u32 cfg = readl(xspi0_cfg);
+
+	return (cfg & BIT(CDU_EN_BIT)) && FIELD_GET(GENMASK(2, 1), cfg) == 2;
+}
+
+static int sc846_s1ex_aligned(void)
+{
+	u32 stat;
+
+	return readl_poll_timeout_atomic(cgu1_base + CGU_STAT, stat,
+					 !(stat & SC846_CLKSALGN), 1, 1000);
+}
+
+static int sc846_s1ex_set_rate(struct clk_hw *hw, unsigned long rate,
+			       unsigned long parent_rate)
+{
+	unsigned long flags;
+	u32 div, divex, stat;
+	int val, ret;
+
+	val = divider_get_val(rate, parent_rate, NULL, 8, CLK_DIVIDER_MAX_AT_ZERO);
+	if (val < 0)
+		return val;
+
+	spin_lock_irqsave(&cdu_lock, flags);
+	ret = -EBUSY;
+	if (sc846_xspi0_uses_sclk1())
+		goto out;
+	ret = sc846_s1ex_aligned();
+	if (ret)
+		goto out;
+	div = readl(cgu1_base + CGU_DIV);
+	stat = readl(cgu1_base + CGU_STAT);
+	ret = -EBUSY;
+	if (!(readl(cgu1_base + CGU_CTL) & SC846_S1SELEXEN) ||
+	    (stat & (SC846_PLOCK | SC846_PLLBP)) != SC846_PLOCK ||
+	    (div & SC846_DIV_LOCK))
+		goto out;
+
+	/* HRM 2-10/11: update the extension divider with the PLL locked. */
+	if (!(div & SC846_DIV_UPDT)) {
+		writel(div | SC846_DIV_UPDT, cgu1_base + CGU_DIV);
+		ret = sc846_s1ex_aligned();
+		if (ret)
+			goto out;
+	}
+	divex = readl(s1ex.reg);
+	writel((divex & ~SC846_S1SELEX) | FIELD_PREP(SC846_S1SELEX, val), s1ex.reg);
+	ret = sc846_s1ex_aligned();
+	if (!ret && !(div & SC846_DIV_UPDT))
+		writel(div, cgu1_base + CGU_DIV);
+out:
+	spin_unlock_irqrestore(&cdu_lock, flags);
+	return ret;
+}
+
+static unsigned long sc846_s1ex_recalc(struct clk_hw *hw, unsigned long parent_rate)
+{
+	return clk_divider_ops.recalc_rate(hw, parent_rate);
+}
+
+static int sc846_s1ex_determine(struct clk_hw *hw, struct clk_rate_request *req)
+{
+	return divider_determine_rate(hw, req, NULL, 8, CLK_DIVIDER_MAX_AT_ZERO);
+}
+
+static const struct clk_ops sc846_s1ex_ops = {
+	.recalc_rate = sc846_s1ex_recalc,
+	.determine_rate = sc846_s1ex_determine,
+	.set_rate = sc846_s1ex_set_rate,
+};
+
+static u8 sc846_xspi1_get_parent(struct clk_hw *hw)
+{
+	return clk_mux_ops.get_parent(hw);
+}
+
+static int sc846_xspi1_set_parent(struct clk_hw *hw, u8 index)
+{
+	return clk_mux_ops.set_parent(hw, index);
+}
+
+static int sc846_xspi1_determine(struct clk_hw *hw, struct clk_rate_request *req)
+{
+	/* Only the firmware-selected SCLK1_1 extension path may be retuned. */
+	if (sc846_xspi1_get_parent(hw) != 2 ||
+	    !(readl(cgu1_base + CGU_CTL) & SC846_S1SELEXEN)) {
+		req->rate = req->best_parent_rate;
+		return 0;
+	}
+	if (req->rate != req->best_parent_rate && sc846_xspi0_uses_sclk1())
+		return -EBUSY;
+
+	return clk_hw_determine_rate_no_reparent(hw, req);
+}
+
+static const struct clk_ops sc846_xspi1_ops = {
+	.get_parent = sc846_xspi1_get_parent,
+	.set_parent = sc846_xspi1_set_parent,
+	.determine_rate = sc846_xspi1_determine,
+};
 
 static void sc846_clock_probe(struct device_node *np)
 {
@@ -153,16 +272,23 @@ static void sc846_clock_probe(struct device_node *np)
 	clks[ADSP_SC846_CLK_CGU1_S0SELEXDIV] =
 	    cgu_divider("cgu1_s0selexdiv", "cgu1_pllclk_half", cgu1 + CGU_DIVEX,
 			0, 8, 0, &cdu_lock);
-	clks[ADSP_SC846_CLK_CGU1_S1SELEXDIV] =
-	    cgu_divider("cgu1_s1selexdiv", "cgu1_pllclk_half", cgu1 + CGU_DIVEX,
-			16, 8, 0, &cdu_lock);
+	cgu1_base = cgu1;
+	xspi0_cfg = cdu + CDU_CFG10;
+	s1ex.reg = cgu1 + CGU_DIVEX;
+	s1ex.shift = 16;
+	s1ex.width = 8;
+	s1ex.flags = CLK_DIVIDER_MAX_AT_ZERO;
+	/* Rate requests stop at the divider, never at the shared PLL. */
+	s1ex.hw.init = CLK_HW_INIT("cgu1_s1selexdiv", "cgu1_pllclk_half", &sc846_s1ex_ops, 0);
+	clks[ADSP_SC846_CLK_CGU1_S1SELEXDIV] = clk_register(NULL, &s1ex.hw);
 	clks[ADSP_SC846_CLK_CGU1_S0SEL] =
 	    clk_register_mux(NULL, "cgu1_sclk0sel", cgu1_s0sels, 2,
 			     CLK_SET_RATE_PARENT, cgu1 + CGU_CTL, 16, 1, 0,
 			     &cdu_lock);
 	clks[ADSP_SC846_CLK_CGU1_S1SEL] =
 	    clk_register_mux(NULL, "cgu1_sclk1sel", cgu1_s1sels, 2,
-			     CLK_SET_RATE_PARENT, cgu1 + CGU_CTL, 17, 1, 0,
+			     CLK_SET_RATE_PARENT | CLK_SET_RATE_NO_REPARENT,
+			     cgu1 + CGU_CTL, 17, 1, 0,
 			     &cdu_lock);
 
 	/* CCLK2_1 and DCLK1_1 */
@@ -219,10 +345,13 @@ static void sc846_clock_probe(struct device_node *np)
 					       spi_sels, &cdu_lock);
 	clks[ADSP_SC846_CLK_GIGE_SEL] = cdu_mux("gige_sel", cdu + CDU_CFG7,
 						gige_sels, &cdu_lock);
-	/* Select among existing source rates; never retune a shared SCLK for flash. */
-	clks[ADSP_SC846_CLK_XSPI1_SEL] =
-		clk_register_mux(NULL, "xspi1_sel", xspi1_sels, ARRAY_SIZE(xspi1_sels),
-				 0, cdu + CDU_CFG8, CDU_MUX_SHIFT, CDU_MUX_WIDTH, 0, &cdu_lock);
+	xspi1_mux.reg = cdu + CDU_CFG8;
+	xspi1_mux.shift = CDU_MUX_SHIFT;
+	xspi1_mux.mask = GENMASK(CDU_MUX_WIDTH - 1, 0);
+	xspi1_mux.lock = &cdu_lock;
+	xspi1_mux.hw.init = CLK_HW_INIT_PARENTS("xspi1_sel", xspi1_sels,
+					       &sc846_xspi1_ops, CLK_SET_RATE_PARENT);
+	clks[ADSP_SC846_CLK_XSPI1_SEL] = clk_register(NULL, &xspi1_mux.hw);
 	clks[ADSP_SC846_CLK_LP_SEL] = cdu_mux("lp_sel", cdu + CDU_CFG9, lp_sels,
 					      &cdu_lock);
 	clks[ADSP_SC846_CLK_XSPI0_SEL] =

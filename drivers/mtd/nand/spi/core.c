@@ -1919,10 +1919,8 @@ static int spinand_debug_clock_set(void *data, u64 val)
 	mutex_lock(&spinand->lock);
 	if (spinand_debug_rate_valid(spinand, val)) {
 		ret = spi_mem_bus_clock(spinand->spimem, &hz, true);
-		if (!ret) {
-			pr_err("error spinand->spimem->spi->max_speed_hz=%u hz=%u ret=%d", spinand->spimem->spi->max_speed_hz, hz, ret);
+		if (!ret)
 			spinand->spimem->spi->max_speed_hz = hz;
-		}
 	}
 	mutex_unlock(&spinand->lock);
 	return ret;

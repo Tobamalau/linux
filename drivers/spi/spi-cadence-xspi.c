@@ -1160,6 +1160,7 @@ static int cdns_sc846_xspi_bus_clock(struct spi_mem *mem, unsigned long *hz,
 {
 	struct cdns_xspi_dev *xspi = spi_controller_get_devdata(mem->spi->controller);
 	unsigned long old;
+	long rounded;
 	int ret;
 
 	if (!xspi->clk)
@@ -1174,10 +1175,13 @@ static int cdns_sc846_xspi_bus_clock(struct spi_mem *mem, unsigned long *hz,
 	/* This is a bus-wide clock, not a per-chip-select divider. */
 	if (of_get_available_child_count(xspi->dev->of_node) != 1)
 		return -EBUSY;
-	if (clk_round_rate(xspi->clk, *hz) != *hz)
-		return -ERANGE;
 	if (old == *hz)
 		return 0;
+	rounded = clk_round_rate(xspi->clk, *hz);
+	if (rounded < 0)
+		return rounded;
+	if (rounded != *hz)
+		return -ERANGE;
 
 	ret = cdns_xspi_wait_for_controller_idle(xspi);
 	if (ret)
