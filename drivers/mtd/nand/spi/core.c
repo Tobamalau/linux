@@ -746,6 +746,10 @@ read_retry:
 		if (ret < 0 && ret != -EBADMSG)
 			break;
 
+		if (ret == -EBADMSG) {
+			pr_info("spi-nand error ret=%i page=%u, eraseblock=%u\n", ret, iter.req.pos.page, iter.req.pos.eraseblock);
+		}
+
 		if (ret == -EBADMSG && spinand->set_read_retry) {
 			if (spinand->read_retries && (++retry_mode <= spinand->read_retries)) {
 				ret = spinand->set_read_retry(spinand, retry_mode);
@@ -893,9 +897,8 @@ static bool spinand_use_cont_read(struct mtd_info *mtd, loff_t from,
 	if (!spinand->cont_read_possible || spinand->read_mode == SPINAND_READ_BUFFER)
 		return false;
 
-	/* OOBs won't be retrieved */
-	if (ops->ooblen || ops->oobbuf || !ops->len ||
-	    (spinand->read_mode == SPINAND_READ_CONTINUOUS && ops->mode == MTD_OPS_RAW))
+	/* Keep raw and OOB requests on the page-buffer path in every mode. */
+	if (ops->ooblen || ops->oobbuf || !ops->len || ops->mode == MTD_OPS_RAW)
 		return false;
 
 	nanddev_offs_to_pos(nand, from, &start_pos);
@@ -1474,8 +1477,12 @@ int spinand_match_and_init(struct spinand_device *spinand,
 
 		op = spinand_select_op_variant(spinand,
 					       info->op_variants.read_cache);
-		if (!op)
+		if (!op) {
+			dev_err(&spinand->spimem->spi->dev,
+				"%s matched, but no supported cache read operation\n",
+				info->model);
 			return -ENOTSUPP;
+		}
 		dev_info(&spinand->spimem->spi->dev,
 				"Selected read_cache: opcode=0x%02x, cmd_bw=%u, "
 				"addr_bw=%u, data_bw=%u, dtr=%u, max_freq=%u\n",
@@ -1842,8 +1849,10 @@ static int spinand_debug_dtr_set(void *data, u64 val)
 	old_max = spi->max_speed_hz;
 	spi->max_speed_hz = hz;
 	read = spinand_select_variant(spinand, chip->op_variants.read_cache, val);
-	cont = spinand_select_variant(spinand, chip->op_variants.cont_read_cache, val);
-	if (!read || !cont) {
+	cont = NULL;
+	if (chip->op_variants.cont_read_cache)
+		cont = spinand_select_variant(spinand, chip->op_variants.cont_read_cache, val);
+	if (!read || (spinand->cont_read_possible && !cont)) {
 		ret = -EOPNOTSUPP;
 		goto restore_limit;
 	}
@@ -1865,7 +1874,7 @@ static int spinand_debug_dtr_set(void *data, u64 val)
 
 		/* SC846 uses spi_mem_no_dirmap_read(), which copies this template. */
 		info->primary_op_tmpl = *read;
-		if (info->secondary_op_tmpl.cmd.opcode)
+		if (cont && info->secondary_op_tmpl.cmd.opcode)
 			info->secondary_op_tmpl = *cont;
 	}
 	goto out;

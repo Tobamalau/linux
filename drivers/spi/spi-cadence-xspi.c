@@ -1119,10 +1119,16 @@ static bool cdns_sc846_xspi_supports_op(struct spi_mem *mem,
 	if (!dtr)
 		return true;
 
-	/*
-	 * W25N02JW DTR cache reads: first only in 1S-4D-4D mode
-	 */
-	return op->cmd.opcode == 0xed;
+	if (op->cmd.opcode == 0xed)
+		return true;
+
+	/* W25N02JW 1S-1D-1D buffered reads use STIG, not ACMD. */
+	return op->cmd.opcode == 0x0d && op->cmd.nbytes == 1 &&
+	       op->cmd.buswidth == 1 && !op->cmd.dtr &&
+	       op->addr.nbytes == 2 && op->addr.buswidth == 1 && op->addr.dtr &&
+	       op->dummy.nbytes == 2 && op->dummy.buswidth == 1 && op->dummy.dtr &&
+	       op->data.dir == SPI_MEM_DATA_IN && op->data.buswidth == 1 &&
+	       op->data.dtr;
 }
 
 static int cdns_xspi_adjust_mem_op_size(struct spi_mem *mem, struct spi_mem_op *op)
