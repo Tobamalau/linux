@@ -1008,11 +1008,20 @@ static int cdns_xspi_mem_op(struct cdns_xspi_dev *cdns_xspi,
 			    const struct spi_mem_op *op)
 {
 	enum spi_mem_data_dir dir = op->data.dir;
+	bool use_acmd;
 
 	if (cdns_xspi->cur_cs != spi_get_chipselect(mem->spi, 0))
 		cdns_xspi->cur_cs = spi_get_chipselect(mem->spi, 0);
 
-	if (cdns_xspi_acmd_can_read(op))
+	use_acmd = cdns_xspi_acmd_can_read(op);
+
+	if (dir == SPI_MEM_DATA_IN && op->addr.nbytes)
+		dev_info(&mem->spi->dev,
+			 "xSPI path=%s opcode=0x%02x addr_nbytes=%u data_nbytes=%u\n",
+			 use_acmd ? "ACMD" : "STIG",
+			 op->cmd.opcode, op->addr.nbytes, op->data.nbytes);
+
+	if (use_acmd)
 		return cdns_xspi_acmd_read(cdns_xspi, op);
 
 	return cdns_xspi_send_stig_command(cdns_xspi, op,
