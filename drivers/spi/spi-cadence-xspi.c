@@ -1177,6 +1177,15 @@ static int cdns_xspi_adjust_mem_op_size(struct spi_mem *mem, struct spi_mem_op *
 
 	op->data.nbytes = clamp_val(op->data.nbytes, 0, cdns_xspi->sdmasize);
 
+
+	/* Temporary diagnostic experiment */
+	if (op->cmd.opcode == 0xed &&
+		op->addr.nbytes == 2 &&
+		op->data.dtr &&
+		op->data.dir == SPI_MEM_DATA_IN)
+		op->data.nbytes = min_t(unsigned int,
+				op->data.nbytes, 128);
+
 	return 0;
 }
 
