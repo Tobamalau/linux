@@ -1016,11 +1016,16 @@ static int cdns_xspi_mem_op(struct cdns_xspi_dev *cdns_xspi,
 	use_acmd = cdns_xspi_acmd_can_read(op);
 
 	if (dir == SPI_MEM_DATA_IN && op->addr.nbytes)
-		dev_info(&mem->spi->dev,
-			 "xSPI path=%s opcode=0x%02x addr_nbytes=%u data_nbytes=%u\n",
-			 use_acmd ? "ACMD" : "STIG",
-			 op->cmd.opcode, op->addr.nbytes, op->data.nbytes);
-
+			dev_info(&mem->spi->dev,
+			"xSPI path=%s opcode=0x%02x cmd=%u/%u/%u addr=0x%llx addr_cfg=%u/%u/%u dummy=%u/%u/%u data=%u/%u/%u dir=%u freq=%u\n",
+			use_acmd ? "ACMD" : "STIG",
+			op->cmd.opcode,
+			op->cmd.nbytes, op->cmd.buswidth, op->cmd.dtr,
+			(unsigned long long)op->addr.val,
+			op->addr.nbytes, op->addr.buswidth, op->addr.dtr,
+			op->dummy.nbytes, op->dummy.buswidth, op->dummy.dtr,
+			op->data.nbytes, op->data.buswidth, op->data.dtr,
+			dir, op->max_freq);
 	if (use_acmd)
 		return cdns_xspi_acmd_read(cdns_xspi, op);
 
