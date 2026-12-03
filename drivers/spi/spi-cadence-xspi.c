@@ -723,6 +723,10 @@ static void cdns_xspi_sdma_handle(struct cdns_xspi_dev *cdns_xspi)
 	sdma_trd_info = readl(cdns_xspi->iobase + CDNS_XSPI_SDMA_TRD_INFO_REG);
 	sdma_dir = FIELD_GET(CDNS_XSPI_SDMA_DIR, sdma_trd_info);
 
+	dev_info(cdns_xspi->dev,
+		 "STIG SDMA: size=%u trd_info=0x%08x dir=%u\n",
+		 sdma_size, sdma_trd_info, sdma_dir);
+
 	switch (sdma_dir) {
 	case CDNS_XSPI_SDMA_DIR_READ:
 		cdns_xspi_sdma_read(cdns_xspi, sdma_size);
@@ -851,6 +855,12 @@ static int cdns_xspi_send_stig_command(struct cdns_xspi_dev *cdns_xspi,
 	}
 	cmd_regs[4] = CDNS_XSPI_CMD_FLD_P1_INSTR_CMD_4(op,
 						       cdns_xspi->cur_cs);
+	if (op->cmd.opcode == 0xed && op->data.dir == SPI_MEM_DATA_IN)
+		dev_info(cdns_xspi->dev,
+			"STIG P1: regs=%08x %08x %08x %08x %08x %08x dummy_remaining=%d\n",
+			cmd_regs[0], cmd_regs[1], cmd_regs[2],
+			cmd_regs[3], cmd_regs[4], cmd_regs[5],
+			dummybytes);
 
 	cdns_xspi_trigger_command(cdns_xspi, cmd_regs);
 
@@ -861,6 +871,13 @@ static int cdns_xspi_send_stig_command(struct cdns_xspi_dev *cdns_xspi,
 		cmd_regs[3] = CDNS_XSPI_CMD_FLD_DSEQ_CMD_3(op, dummybytes);
 		cmd_regs[4] = CDNS_XSPI_CMD_FLD_DSEQ_CMD_4(op,
 							   cdns_xspi->cur_cs);
+
+		if (op->cmd.opcode == 0xed && op->data.dir == SPI_MEM_DATA_IN)
+			dev_info(cdns_xspi->dev,
+				 "STIG DSEQ: regs=%08x %08x %08x %08x %08x %08x data_nbytes=%u dummy_remaining=%d\n",
+				 cmd_regs[0], cmd_regs[1], cmd_regs[2],
+				 cmd_regs[3], cmd_regs[4], cmd_regs[5],
+				 op->data.nbytes, dummybytes);
 
 		cdns_xspi->in_buffer = op->data.buf.in;
 		cdns_xspi->out_buffer = op->data.buf.out;
@@ -879,6 +896,11 @@ static int cdns_xspi_send_stig_command(struct cdns_xspi_dev *cdns_xspi,
 	cdns_xspi->set_interrupts_handler(cdns_xspi, false);
 
 	cmd_status = cdns_xspi_check_command_status(cdns_xspi, false);
+
+	if (op->cmd.opcode == 0xed && op->data.dir == SPI_MEM_DATA_IN)
+		dev_info(cdns_xspi->dev,
+			"STIG result: status=0x%08x xfer_error=%u\n",
+			 cmd_status, cdns_xspi->xfer_error);
 	if (cmd_status)
 		return -EPROTO;
 
@@ -912,6 +934,12 @@ static void cdns_xspi_acmd_setup_read_seq(struct cdns_xspi_dev *cdns_xspi,
 				   (op->dummy.dtr ? 2 : 1));
 
 	writel(cfg0, cdns_xspi->iobase + CDNS_XSPI_READ_SEQ_CFG0_REG);
+
+	if (op->cmd.opcode == 0xed)
+		dev_info(cdns_xspi->dev,
+			 "ACMD READ_SEQ_CFG0: programmed=0x%08x readback=0x%08x\n",
+			 cfg0,
+			 readl(cdns_xspi->iobase + CDNS_XSPI_READ_SEQ_CFG0_REG));
 }
 
 static int cdns_xspi_acmd_check_status(struct cdns_xspi_dev *cdns_xspi)
