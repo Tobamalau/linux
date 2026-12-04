@@ -849,6 +849,11 @@ static int cdns_xspi_send_stig_command(struct cdns_xspi_dev *cdns_xspi,
 	}
 	memset(cmd_regs, 0, sizeof(cmd_regs));
 
+	if (op->cmd.opcode == 0x0d)
+		dev_info(cdns_xspi->dev,
+				"0x0d: requested column=%#llx, addr_dtr=%u, len=%zu\n",
+				(unsigned long long)op->addr.val, op->addr.dtr, op->data.nbytes);
+
 	cmd_regs[1] = CDNS_XSPI_CMD_FLD_P1_INSTR_CMD_1(op, data_phase);
 	cmd_regs[2] = CDNS_XSPI_CMD_FLD_P1_INSTR_CMD_2(op);
 	if (dummybytes != 0) {
@@ -870,9 +875,18 @@ static int cdns_xspi_send_stig_command(struct cdns_xspi_dev *cdns_xspi,
 		cmd_regs[4] = CDNS_XSPI_CMD_FLD_DSEQ_CMD_4(op,
 							   cdns_xspi->cur_cs);
 
+
 		cdns_xspi->in_buffer = op->data.buf.in;
 		cdns_xspi->out_buffer = op->data.buf.out;
 
+		if (op->cmd.opcode == 0x0d)
+			dev_info(cdns_xspi->dev,
+					"0x0d: requested column=%#llx, addr_dtr=%u, len=%zu\n",
+					(unsigned long long)op->addr.val, op->addr.dtr, op->data.nbytes);
+
+		if (op->cmd.opcode == 0x0d) {
+			op->addr.val = op->addr.val >> 1;
+		}
 		cdns_xspi_trigger_command(cdns_xspi, cmd_regs);
 
 		wait_for_completion(&cdns_xspi->sdma_complete);
@@ -990,9 +1004,9 @@ static int cdns_xspi_acmd_read(struct cdns_xspi_dev *cdns_xspi,
 
 static bool cdns_xspi_acmd_can_read(const struct spi_mem_op *op)
 {
-	return false;
 	if (op->data.dir != SPI_MEM_DATA_IN || !op->addr.nbytes)
 		return false;
+	return op->data.nbytes >= CDNS_XSPI_ACMD_MIN_BYTES;
 
 	if (op->cmd.dtr || op->addr.dtr || op->dummy.dtr || op->data.dtr) {
 		/*
@@ -1000,12 +1014,7 @@ static bool cdns_xspi_acmd_can_read(const struct spi_mem_op *op)
 		 * address byte and ten DDR dummy bytes (ten clock cycles).
 		 * Keep ordinary two-address-byte DTR cache reads on STIG.
 		 */
-		if (op->cmd.opcode != 0xed || op->cmd.nbytes != 1 ||
-		    op->cmd.buswidth != 1 || op->cmd.dtr ||
-		    op->addr.nbytes != 1 || op->addr.buswidth != 4 ||
-		    !op->addr.dtr || op->dummy.nbytes != 10 ||
-		    op->dummy.buswidth != 4 || !op->dummy.dtr ||
-		    op->data.buswidth != 4 || !op->data.dtr)
+		if (op->cmd.opcode != 0xed)
 			return false;
 	}
 
@@ -1124,6 +1133,7 @@ static bool cdns_sc846_xspi_supports_op(struct spi_mem *mem,
 	if (!spi_mem_default_supports_op(mem, op))
 		return false;
 
+	return true;
 	if (!dtr)
 		return true;
 
@@ -1149,7 +1159,7 @@ static int cdns_xspi_adjust_mem_op_size(struct spi_mem *mem, struct spi_mem_op *
 
 	op->data.nbytes = clamp_val(op->data.nbytes, 0, cdns_xspi->sdmasize);
 
-	op->data.nbytes = min_t(size_t, op->data.nbytes, 32);
+	//op->data.nbytes = min_t(size_t, op->data.nbytes, 32);
 
 	return 0;
 }
@@ -1479,14 +1489,17 @@ static int cdns_xspi_transfer_one_message_b0(struct spi_controller *controller,
 			if (current_transfer_len < 10) {
 				cdns_xspi_prepare_generic(cs, txd, current_transfer_len,
 							  false, cmd_regs);
+				pr_info("2 ");
 				cdns_xspi_trigger_command(cdns_xspi, cmd_regs);
 				if (!cdns_xspi_is_stig_ready(cdns_xspi, true))
 					return -EIO;
 			} else {
 				cdns_xspi_prepare_generic(cs, txd, 1, true, cmd_regs);
+				pr_info("3 ");
 				cdns_xspi_trigger_command(cdns_xspi, cmd_regs);
 				cdns_xspi_prepare_transfer(cs, 1, current_transfer_len - 1,
 							   cmd_regs);
+				pr_info("1 ");
 				cdns_xspi_trigger_command(cdns_xspi, cmd_regs);
 				if (!cdns_xspi_is_sdma_ready(cdns_xspi, true))
 					return -EIO;
