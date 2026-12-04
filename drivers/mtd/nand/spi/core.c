@@ -320,6 +320,14 @@ static int spinand_ondie_ecc_finish_io_req(struct nand_device *nand,
 
 	/* Finish a page read: check the status, report errors/bitflips */
 	ret = spinand_check_ecc_status(spinand, engine_conf->status);
+
+	pr_info("ECC: continuous=%u block=%u page=%u len=%u status=0x%02x ecc=0x%02x ret=%d\n",
+		req->continuous, req->pos.eraseblock,
+		req->pos.page, req->datalen,
+		engine_conf->status,
+		(unsigned int)(engine_conf->status & STATUS_ECC_MASK),
+		ret);
+
 	if (ret == -EBADMSG) {
 		mtd->ecc_stats.failed++;
 	} else if (ret > 0) {
