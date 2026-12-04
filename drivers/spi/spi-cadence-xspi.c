@@ -335,6 +335,7 @@
 #define MRVL_XSPI_POLL_TIMEOUT_US	1000
 #define MRVL_XSPI_POLL_DELAY_US		10
 
+#define CDNS_XSPI_MINICTL_CLKMODE 0x1008
 /* Macros for calculating data bits in generic command
  * Up to 10 bytes can be fit into cmd_registers
  * least significant is placed in cmd_reg[1]
@@ -826,12 +827,14 @@ static int cdns_xspi_set_work_mode(struct cdns_xspi_dev *cdns_xspi, int mode)
 }
 
 static int cdns_xspi_send_stig_command(struct cdns_xspi_dev *cdns_xspi,
-				       const struct spi_mem_op *op,
+				       const struct spi_mem_op *opin,
 				       bool data_phase)
 {
 	u32 cmd_regs[6];
 	u32 cmd_status;
 	int ret;
+	struct spi_mem_op adjusted_op = *opin;
+	struct spi_mem_op *op = &adjusted_op;
 	int dummybytes = op->dummy.nbytes;
 
 	ret = cdns_xspi_set_work_mode(cdns_xspi, CDNS_XSPI_WORK_MODE_STIG);
@@ -841,7 +844,11 @@ static int cdns_xspi_send_stig_command(struct cdns_xspi_dev *cdns_xspi,
 	cdns_xspi->set_interrupts_handler(cdns_xspi, true);
 	cdns_xspi->xfer_error = false;
 
+	if (op->cmd.opcode == 0x0d) {
+		op->addr.val = op->addr.val >> 1;
+	}
 	memset(cmd_regs, 0, sizeof(cmd_regs));
+
 	cmd_regs[1] = CDNS_XSPI_CMD_FLD_P1_INSTR_CMD_1(op, data_phase);
 	cmd_regs[2] = CDNS_XSPI_CMD_FLD_P1_INSTR_CMD_2(op);
 	if (dummybytes != 0) {
@@ -983,6 +990,7 @@ static int cdns_xspi_acmd_read(struct cdns_xspi_dev *cdns_xspi,
 
 static bool cdns_xspi_acmd_can_read(const struct spi_mem_op *op)
 {
+	return false;
 	if (op->data.dir != SPI_MEM_DATA_IN || !op->addr.nbytes)
 		return false;
 
@@ -1125,7 +1133,7 @@ static bool cdns_sc846_xspi_supports_op(struct spi_mem *mem,
 	/* W25N02JW 1S-1D-1D buffered reads use STIG, not ACMD. */
 	return op->cmd.opcode == 0x0d && op->cmd.nbytes == 1 &&
 	       op->cmd.buswidth == 1 && !op->cmd.dtr &&
-	       op->addr.nbytes == 2 && op->addr.buswidth == 1 && op->addr.dtr &&
+	       op->addr.nbytes == 2 && op->addr.buswidth == 1 &&
 	       op->dummy.nbytes == 2 && op->dummy.buswidth == 1 && op->dummy.dtr &&
 	       op->data.dir == SPI_MEM_DATA_IN && op->data.buswidth == 1 &&
 	       op->data.dtr;
@@ -1140,6 +1148,8 @@ static int cdns_xspi_adjust_mem_op_size(struct spi_mem *mem, struct spi_mem_op *
 		return 0;
 
 	op->data.nbytes = clamp_val(op->data.nbytes, 0, cdns_xspi->sdmasize);
+
+	op->data.nbytes = min_t(size_t, op->data.nbytes, 32);
 
 	return 0;
 }
@@ -1559,6 +1569,7 @@ static int cdns_sc846_xspi_custom_init(struct cdns_xspi_dev *cdns_xspi)
 	       cdns_xspi->auxbase + CDNS_XSPI_CCP_PHY_IE_TIMER);
 	writel(0, cdns_xspi->iobase + CDNS_XSPI_RF_MINICTRL_REGS_DLL_PHY_CTRL);
 
+	//writel(1, cdns_xspi->iobase + CDNS_XSPI_MINICTL_CLKMODE);
 	cdns_xspi_reset_dll(cdns_xspi);
 
 	return adi_xspi_dll_locked(cdns_xspi);
